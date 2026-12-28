@@ -47,7 +47,7 @@ export default async function HomePage() {
       brand_name,
       product_name,
       category,
-      current_version:product_versions!products_current_version_id_fkey (
+      current_version:product_versions (
         serving_household_text,
         calories_kcal,
         protein_g,
