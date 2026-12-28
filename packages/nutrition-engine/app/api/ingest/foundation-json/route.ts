@@ -101,7 +101,28 @@ export async function GET(request: Request) {
   }
 
   const rawText = fs.readFileSync(filePath, 'utf-8');
-  const parsed = JSON.parse(rawText);
+  if (!rawText || rawText.trim().length < 100) {
+    return NextResponse.json(
+      { error: 'File is empty or too short', bytes: rawText.length, preview: rawText.slice(0, 200) },
+      { status: 400 }
+    );
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err: any) {
+    return NextResponse.json(
+      {
+        error: 'JSON.parse failed',
+        message: err?.message,
+        bytes: rawText.length,
+        startsWith: rawText.slice(0, 100),
+        endsWith: rawText.slice(-100),
+      },
+      { status: 400 }
+    );
+  }
   const allFoods: any[] = parsed.FoundationFoods || parsed.foods || [];
   const batch = allFoods.slice(offset, offset + limit);
 
