@@ -2,10 +2,11 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 
 export const maxDuration = 60;
 
-// 1. Relevance Filter: exclude non-protein staples, baby food, oils, spices, etc.
+// 1. Relevance Filter
 const IRRELEVANT_KEYWORDS = [
   'babyfood', 'baby food', 'infant', 'toddler', 'formula',
   'spice', 'seasoning', 'salt,', 'pepper,', 'vinegar', 'mustard', 'ketchup',
@@ -19,7 +20,7 @@ function isRelevantFood(description: string, category?: string): boolean {
   return !IRRELEVANT_KEYWORDS.some((kw) => text.includes(kw));
 }
 
-// 2. Display Name Cleaner: preserves raw_name untouched, creates scannable title
+// 2. Display Name Cleaner (preserves raw_name untouched)
 function titleCase(str: string): string {
   return str
     .toLowerCase()
@@ -102,26 +103,12 @@ export async function GET(request: Request) {
   const rawText = fs.readFileSync(filePath, 'utf-8');
   if (!rawText || rawText.trim().length < 100) {
     return NextResponse.json(
-      { error: 'File is empty or too short', bytes: rawText.length, preview: rawText.slice(0, 200) },
+      { error: 'File is empty or too short', bytes: rawText.length },
       { status: 400 }
     );
   }
 
-  let parsed: any;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch (err: any) {
-    return NextResponse.json(
-      {
-        error: 'JSON.parse failed',
-        message: err?.message,
-        bytes: rawText.length,
-        startsWith: rawText.slice(0, 100),
-        endsWith: rawText.slice(-100),
-      },
-      { status: 400 }
-    );
-  }
+  const parsed = JSON.parse(rawText);
   const allFoods: any[] = parsed.FoundationFoods || parsed.foods || [];
   const batch = allFoods.slice(offset, offset + limit);
 
@@ -140,9 +127,9 @@ export async function GET(request: Request) {
 
   for (const food of batch) {
     const rawName: string = food.description || '';
-    const category: string = food.foodCategory?.description || food.foodCategory || '';
+    const categoryText: string = food.foodCategory?.description || food.foodCategory || '';
 
-    if (!isRelevantFood(rawName, category)) {
+    if (!isRelevantFood(rawName, categoryText)) {
       stats.skippedIrrelevant++;
       continue;
     }
@@ -160,20 +147,33 @@ export async function GET(request: Request) {
 
     const displayName = toDisplayName(rawName);
     const slug = toSlug(displayName, food.fdcId);
-    const proteinDensityPct = Number((((proteinG * 4) / calories) * 100).toFixed(2));
+
+    // Atwater & Protein Density calculations
+    const atwaterExpected = Number((proteinG * 4 + fatG * 9 + carbsG * 4).toFixed(2));
+    const atwaterDeviationPct =
+      calories > 0
+        ? Number((((atwaterExpected - calories) / calories) * 100).toFixed(2))
+        : 0;
+    const proteinDensityRawPct = Number((((proteinG * 4) / calories) * 100).toFixed(2));
+    const proteinDensityClampedPct = Math.min(100, Math.max(0, proteinDensityRawPct));
     const caloriesPer25g = Math.round((calories / proteinG) * 25);
 
+    const fingerprint = crypto
+      .createHash('sha256')
+      .update(`usda:${food.fdcId}:100g:${calories}:${proteinG}:${fatG}:${carbsG}`)
+      .digest('hex');
+
+    // 1. Upsert into `products` (matches exact NOT NULL columns)
     const { data: product, error: prodErr } = await supabase
       .from('products')
       .upsert(
         {
           slug,
+          brand_name: 'USDA Whole Food',
           product_name: displayName,
           raw_name: rawName,
-          brand_name: 'USDA Whole Food',
-          product_type: 'WHOLE_FOOD',
-          source_type: 'USDA_FOUNDATION_JSON',
-          source_id: String(food.fdcId),
+          primary_source: 'USDA_FDC', // <-- Swap ONLY if Step 1 shows a different enum value
+          primary_source_id: String(food.fdcId),
           is_published: true,
         },
         { onConflict: 'slug' }
@@ -186,18 +186,28 @@ export async function GET(request: Request) {
       continue;
     }
 
+    // 2. Insert into `product_versions` (matches exact NOT NULL columns)
     const { data: version, error: verErr } = await supabase
       .from('product_versions')
       .insert({
         product_id: product.id,
+        label_fingerprint: fingerprint,
+        serving_size_value: 100,
+        serving_size_unit: 'g',
+        serving_weight_grams: 100,
         serving_size_label: '100 g',
         serving_size_g: 100,
         calories_kcal: Math.round(calories),
         protein_g: Number(proteinG.toFixed(1)),
         total_fat_g: Number(fatG.toFixed(1)),
         total_carb_g: Number(carbsG.toFixed(1)),
-        protein_density_pct: proteinDensityPct,
+        atwater_expected_kcal: atwaterExpected,
+        atwater_deviation_pct: atwaterDeviationPct,
+        protein_density_raw_pct: proteinDensityRawPct,
+        protein_density_clamped_pct: proteinDensityClampedPct,
+        protein_density_pct: proteinDensityClampedPct,
         calories_per_25g_protein: caloriesPer25g,
+        flag_protein_dv_declared: false,
         dv_protein_declared: false,
       })
       .select('id')
@@ -208,6 +218,7 @@ export async function GET(request: Request) {
       continue;
     }
 
+    // 3. Point product.current_version_id to the new version
     await supabase
       .from('products')
       .update({ current_version_id: version.id })
@@ -215,7 +226,13 @@ export async function GET(request: Request) {
 
     stats.inserted++;
     if (stats.sample.length < 5) {
-      stats.sample.push({ displayName, rawName, proteinG, calories, proteinDensityPct });
+      stats.sample.push({
+        displayName,
+        rawName,
+        proteinG,
+        calories,
+        proteinDensityClampedPct,
+      });
     }
   }
 
