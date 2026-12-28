@@ -89,7 +89,6 @@ export async function GET(request: Request) {
 
   const filePath = path.join(
     process.cwd(),
-    'data',
     'FoodData_Central_foundation_food_json_2026-10-29.json'
   );
 
